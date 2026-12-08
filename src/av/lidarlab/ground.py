@@ -108,8 +108,58 @@ def ransac_ground(xyz, iters: int = 100, dist: float = 0.15, seed=1, max_range: 
     Returns:
         dict ``{normal [a, b, c], d, inliers (count of best RANSAC plane), candidates (m), height (n,) float32}``.
     """
-    # TODO 2: write your code here (see README).
-    raise NotImplementedError("TODO 2")
+    p = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
+    pd = p.astype(np.float64)
+    # 1. candidates: points within max_range in BEV, then every stride-th one (same rule as ransac_ground_js)
+    near = np.nonzero(pd[:, 0] ** 2 + pd[:, 1] ** 2 <= max_range * max_range)[0]
+    stride = max(1, len(near) // sample)
+    cand = pd[near[::stride]]
+    m = len(cand)
+
+    # 2. RANSAC hypotheses. All draws come from one seeded generator, so the result is deterministic;
+    #    the `iters` planes are scored together with one (iters, m) matrix product instead of a Python loop.
+    best, best_count = None, 0
+    if m >= 3:
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, m, size=(iters, 3))
+        distinct = (idx[:, 0] != idx[:, 1]) & (idx[:, 1] != idx[:, 2]) & (idx[:, 0] != idx[:, 2])
+        p0, p1, p2 = cand[idx[:, 0]], cand[idx[:, 1]], cand[idx[:, 2]]
+        nrm = np.cross(p1 - p0, p2 - p0)
+        L = np.linalg.norm(nrm, axis=1)
+        ok = distinct & (L > 1e-9)  # skip repeated or collinear samples
+        nrm = nrm / np.where(ok, L, 1.0)[:, None]
+        nrm = np.where(nrm[:, 2:3] < 0, -nrm, nrm)  # orient the normal upwards (c > 0)
+        ok &= nrm[:, 2] >= min_normal_z  # skip planes that are too steep to be the road
+        if ok.any():
+            nrm, p0 = nrm[ok], p0[ok]
+            d = -np.einsum("ij,ij->i", nrm, p0)
+            counts = np.count_nonzero(np.abs(nrm @ cand.T + d[:, None]) <= dist, axis=1)
+            k = int(np.argmax(counts))  # first plane with the most inliers
+            best_count = int(counts[k])
+            best = (float(nrm[k, 0]), float(nrm[k, 1]), float(nrm[k, 2]), float(d[k]))
+
+    # 3. fallback: horizontal plane at the 5th percentile of the candidate heights
+    if best is None:
+        z0 = float(np.percentile(cand[:, 2], 5)) if m else 0.0
+        best, best_count = (0.0, 0.0, 1.0, -z0), 0
+    a, b, c, d = best
+
+    # 4. least-squares refit z = p x + q y + r on the inliers of the best plane (also after the fallback);
+    #    with fewer than 3 candidates there is nothing to fit and the fallback plane is returned as is
+    if m >= 3:
+        inl = np.abs(a * cand[:, 0] + b * cand[:, 1] + c * cand[:, 2] + d) <= dist
+        if np.count_nonzero(inl) >= 3:
+            q = cand[inl]
+            A = np.column_stack([q[:, 0], q[:, 1], np.ones(len(q))])
+            (pp, qq, rr), *_ = np.linalg.lstsq(A, q[:, 2], rcond=None)
+            Ln = math.sqrt(pp * pp + qq * qq + 1)
+            if 1 / Ln >= min_normal_z:  # keep the refit only if it is still a road-like plane
+                a, b, c, d = -pp / Ln, -qq / Ln, 1 / Ln, -rr / Ln
+
+    # 5. signed distance of every input point to the plane
+    height = (a * pd[:, 0] + b * pd[:, 1] + c * pd[:, 2] + d).astype(np.float32)
+    return {"normal": [float(a), float(b), float(c)], "d": float(d), "inliers": best_count, "candidates": m,
+            "height": height}
 
 
 def plane_z(g, x, y):

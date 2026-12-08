@@ -78,8 +78,27 @@ def project_points(cam, xyz, clip: bool = True):
     Returns:
         ``(uv (n, 2) float with NaN where invalid, Z (n,) depth for every point, valid bool (n,))``.
     """
-    # TODO 7: write your code here (see README).
-    raise NotImplementedError("TODO 7")
+    p = np.asarray(xyz, float).reshape(-1, 3)
+    T = np.asarray(cam["cam_from_vehicle"], float)
+    P = p @ T[:3, :3].T + T[:3, 3]  # 1. vehicle frame -> camera frame
+    X, Y, Z = P[:, 0], P[:, 1], P[:, 2]
+    valid = Z >= cam["near"]  # 2. in front of the camera
+    Zs = np.where(valid, Z, 1.0)  # guard the division for invalid points
+    a, b = X / Zs, Y / Zs
+    r2 = a * a + b * b
+    valid &= r2 <= cam["r_max"] ** 2  # beyond r_max the distortion polynomial folds back
+    k1, k2, p1, p2, k3 = [float(v) for v in cam["dist"]]  # 3. OpenCV radial-tangential distortion
+    radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
+    xd = a * radial + 2 * p1 * a * b + p2 * (r2 + 2 * a * a)
+    yd = b * radial + p1 * (r2 + 2 * b * b) + 2 * p2 * a * b
+    K = np.asarray(cam["K"], float)
+    u = K[0, 0] * xd + K[0, 1] * yd + K[0, 2]  # 4. intrinsics (with skew)
+    v = K[1, 1] * yd + K[1, 2]
+    if clip:  # 5. inside the image
+        valid &= (u >= 0) & (u < cam["width"]) & (v >= 0) & (v < cam["height"])
+    uv = np.stack([u, v], axis=1)
+    uv[~valid] = np.nan
+    return uv, Z, valid
 
 
 def project_point(cam, p, clip: bool = True):
